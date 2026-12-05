@@ -61,7 +61,7 @@ import matplotlib.pyplot as plt
 # ----------------------------------------------------------------------------
 
 MASTODON_BASE_URL = os.environ.get("MASTODON_BASE_URL", "https://mastodon.es")
-MASTODON_TOKEN = os.environ.get("MASTODON_TOKEN", "")
+MASTODON_TOKEN = os.environ.get("MASTODON_TOKEN", "zMVJ_5P4dbraJnTtsEVdXLPJVa9Otjtdvb4OQuyMuCk")
 DATA_SOURCE = os.environ.get("DATA_SOURCE", "entumano")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "120"))
 POST_AS_THREAD = os.environ.get("POST_AS_THREAD", "1") != "0"
