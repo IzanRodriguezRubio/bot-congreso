@@ -1,0 +1,29 @@
+name: Bot votos Congreso
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # cada 5 minutos
+  workflow_dispatch:          # permite lanzarlo a mano para probar
+permissions:
+  contents: write             # necesario para guardar seen.json
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests matplotlib
+      - run: |
+          export RUN_ONCE=1
+          python3 bot_congreso_mastodon.py
+        env:
+          MASTODON_BASE_URL: ${{ secrets.MASTODON_BASE_URL }}
+          MASTODON_TOKEN: ${{ secrets.MASTODON_TOKEN }}
+      - name: Guardar el estado de votaciones ya publicadas
+        run: |
+          git config user.name "bot-congreso"
+          git config user.email "bot@usuarios.noreply.github.com"
+          git add seen.json
+          git diff --cached --quiet || git commit -m "estado seen.json"
+          git push
