@@ -61,7 +61,7 @@ import matplotlib.pyplot as plt
 # ----------------------------------------------------------------------------
 
 MASTODON_BASE_URL = os.environ.get("MASTODON_BASE_URL", "https://mastodon.es")
-MASTODON_TOKEN = os.environ.get("MASTODON_TOKEN", "zMVJ_5P4dbraJnTtsEVdXLPJVa9Otjtdvb4OQuyMuCk")
+MASTODON_TOKEN = os.environ.get("MASTODON_TOKEN", "")
 DATA_SOURCE = os.environ.get("DATA_SOURCE", "entumano")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "120"))
 POST_AS_THREAD = os.environ.get("POST_AS_THREAD", "1") != "0"
@@ -72,7 +72,7 @@ USER_AGENT = "bot-mastodon-votes-congreso/1.0 (contact: @votre_compte)"
 # Données ouvertes officielles du Congrès (votations, XML/JSON) :
 CONGRESO_OPENDATA = "https://www.congreso.es/es/opendata/votaciones"
 # API publique en JSON, sans enregistrement (source communautaire) :
-ENTUMANO_API = "https://elcongresoentumano.es/api/votaciones"
+ENTUMANO_API = "https://www.elcongresoentumano.es/api/public/v1"
 
 # Étiquettes publiées avec chaque toot
 HASHTAGS = "#Congreso #Votaciones #PolíticaES"
@@ -123,60 +123,92 @@ def fetch_json(url: str, params: Optional[Dict[str, str]] = None) -> Any:
 
 def normalize_vote(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
-    Normalise une votation provenant de n'importe quelle source vers :
+    Normalise une votation de l'API elcongresoentumano v1 vers :
     {
       "id": str,
       "sesion": str, "fecha": str, "titulo": str,
       "resultado": str,          # "Aprobada", "Rechazada", ...
       "totales": {"sí": int, "no": int, "abstención": int},
-      "grupos": [{"grupo": str, "sí": int, "no": int, "abst": int}],
-      "url": str                 # source officielle de la votation
+      "grupos": [{"grupo": str, "sí": int, "no": int, "abst": int,
+                  "ausentes": int}],
+      "url": str                 # source de la votation
     }
     """
-    # Format "entumano" (déjà très proche) :
-    if "id" in raw and "grupos" in raw:
-        return raw
-
-    # Format générique données ouvertes du Congrès : adaptez les clés si
-    # l'export officiel évolue (voir la documentation sur CONGRESO_OPENDATA).
     try:
+        tot = raw.get("totales") or {}
+        resultado = ("Aprobada" if raw.get("aprobada") else "Rechazada"
+                     ) if raw.get("aprobada") is not None else "n/d"
+        grupos = []
+        for g in raw.get("porGrupo") or []:
+            grupos.append({
+                "grupo": g.get("grupo") or g.get("nombre") or "?",
+                "sí": int(g.get("si") or g.get("sí") or 0),
+                "no": int(g.get("no") or 0),
+                "abst": int(g.get("abstencion") or g.get("abst") or 0),
+                "ausentes": int(g.get("ausente") or g.get("ausentes") or 0),
+            })
         return {
-            "id": str(raw.get("idVotacion") or raw.get("id")),
+            "id": str(raw.get("id")),
             "sesion": str(raw.get("sesion", "")),
             "fecha": str(raw.get("fecha", "")),
-            "titulo": str(raw.get("textoExpediente") or raw.get("titulo", "")),
-            "resultado": str(raw.get("resultado", "")),
+            "titulo": (raw.get("tituloOficial")
+                       or raw.get("tituloCorto") or raw.get("titulo") or ""),
+            "resultado": resultado,
             "totales": {
-                "sí": int(raw.get("totSi", 0)),
-                "no": int(raw.get("totNo", 0)),
-                "abstención": int(raw.get("totAbst", 0)),
+                "sí": int(tot.get("si") or tot.get("sí") or 0),
+                "no": int(tot.get("no") or 0),
+                "abstención": int(tot.get("abstencion") or 0),
             },
-            "grupos": raw.get("grupos", []),
-            "url": raw.get("urlDetalle") or CONGRESO_OPENDATA,
+            "grupos": grupos,
+            "url": raw.get("urlApp") or "https://elcongresoentumano.es",
         }
     except (TypeError, ValueError):
         return None
 
 
 def fetch_votaciones(source: str) -> List[Dict[str, Any]]:
-    """Renvoie la liste des votations connues, les plus récentes en premier."""
+    """Renvoie la liste des votations, les plus récentes en premier.
+    Source "entumano" : pagination sur /votaciones (20 par page max 100)."""
     if source == "entumano":
-        data = fetch_json(ENTUMANO_API)
+        votaciones: List[Dict[str, Any]] = []
+        offset = 0
+        while True:
+            data = fetch_json(f"{ENTUMANO_API}/votaciones",
+                              params={"limit": "100", "offset": str(offset)})
+            items = data.get("items", [])
+            votaciones += items
+            offset += len(items)
+            if not items or offset >= int(data.get("total", 0)):
+                break
+        out = []
+        for raw in votaciones:
+            vot = normalize_vote(raw)
+            if vot and vot.get("id"):
+                out.append(vot)
+        return out
     elif source == "congreso":
-        data = fetch_json(
-            CONGRESO_OPENDATA,
-            params={"formato": "json"},
-        )
-    else:
-        raise ValueError(f"Source inconnue : {source}")
+        raise NotImplementedError(
+            "Source 'congreso' : adaptez l'export des données ouvertes "
+            f"({CONGRESO_OPENDATA}) au format attendu par normalize_vote.")
+    raise ValueError(f"Source inconnue : {source}")
 
-    items = data if isinstance(data, list) else data.get("votaciones", [])
-    out = []
-    for raw in items:
-        vot = normalize_vote(raw)
-        if vot and vot.get("id"):
-            out.append(vot)
-    return out
+
+def enrich_with_detail(vot: Dict[str, Any]) -> Dict[str, Any]:
+    """Complète une votation avec son détail /votaciones/{id}, qui fournit
+    le desglose par groupe (porGrupo), absent de la liste paginée."""
+    try:
+        data = fetch_json(f"{ENTUMANO_API}/votaciones/{vot['id']}")
+        detail = normalize_vote(data)
+        if detail:
+            # On conserve le titre court de la liste s'il existe déjà.
+            if len(detail["titulo"]) > len(vot["titulo"]):
+                pass  # le détail est plus précis, on le garde
+            detail["titulo"] = detail["titulo"] or vot["titulo"]
+            return detail
+    except requests.RequestException as exc:
+        print(f"[AVERTISSEMENT] détail indisponible pour {vot['id']} : {exc}",
+              file=sys.stderr)
+    return vot
 
 
 # ----------------------------------------------------------------------------
@@ -457,7 +489,7 @@ def publish_votacion(client: MastodonClient, vot: Dict[str, Any]) -> None:
 def run_once(client: MastodonClient, seen: Dict[str, Any]) -> int:
     """Sonde la source et publie les votations inédites. Renvoie le nombre."""
     published_ids = set(seen.get("published", []))
-    new = [v for v in fetch_votaciones(DATA_SOURCE)
+    new = [enrich_with_detail(v) for v in fetch_votaciones(DATA_SOURCE)
            if v["id"] not in published_ids]
     # Publier du plus ancien au plus récent pour conserver l'ordre du fil.
     for vot in reversed(new):
@@ -478,6 +510,7 @@ def main() -> None:
     seen = load_seen()
     print(f"Démarrage : source={DATA_SOURCE}, "
           f"intervalle={POLL_INTERVAL}s, instance={MASTODON_BASE_URL}")
+    run_once_only = os.environ.get("RUN_ONCE", "0") == "1"
     while True:
         try:
             n = run_once(client, seen)
@@ -485,6 +518,8 @@ def main() -> None:
                 print(f"{n} nouvelle(s) votation(s) publiée(s).")
         except Exception:
             traceback.print_exc()
+        if run_once_only:
+            break  # mode GitHub Actions : un cycle puis arrêt
         time.sleep(POLL_INTERVAL)
 
 
