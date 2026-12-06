@@ -22,7 +22,9 @@ Installation :
   pip install requests matplotlib
   # Créer un compte Mastodon dédié, puis générer le jeton :
   #   Préférences > Développement > Nouvelle application
-  #   Portées nécessaires : read:accounts, write:statuses
+  #   Portées nécessaires : read:accounts, write:statuses, write:media
+  #   (write:media est obligatoire pour joindre l'image au toot ;
+  #    si vous modifiez les portées après coup, régénérez le jeton)
 
 Lancement :
   export MASTODON_BASE_URL="https://mastodon.es"
@@ -61,7 +63,7 @@ import matplotlib.pyplot as plt
 # ----------------------------------------------------------------------------
 
 MASTODON_BASE_URL = os.environ.get("MASTODON_BASE_URL", "https://mastodon.es")
-MASTODON_TOKEN = os.environ.get("MASTODON_TOKEN", "")
+MASTODON_TOKEN = os.environ.get("MASTODON_TOKEN", "va0K5DD-IZpcNledzR1rydoIQeqH0kr2qE2ey076GMk")
 DATA_SOURCE = os.environ.get("DATA_SOURCE", "entumano")
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "120"))
 POST_AS_THREAD = os.environ.get("POST_AS_THREAD", "1") != "0"
@@ -80,11 +82,16 @@ HASHTAGS = "#Congreso #Votaciones #PolíticaES"
 # Tronc de caractères Mastodon (500 par défaut sur la plupart des instances)
 MAX_TOOT_LEN = 480
 
+# Ne publier que les votations à partir de cette date (format ISO).
+# 29/11/2026 : élections générales, début de la nouvelle législature.
+# Laisser vide pour tout publier.
+SINCE_DATE = os.environ.get("SINCE_DATE", "2026-11-29")
+
 # Image jointe : générer un graphique PNG des votes par groupe
 ATTACH_IMAGE = os.environ.get("ATTACH_IMAGE", "1") != "0"
 IMAGE_PATH = os.environ.get("IMAGE_PATH", "votacion.png")
-ALT_TEXT = "Graphique en barres des votes par groupe parlementaire : \
-pour, contre, abstentions et absences."
+ALT_TEXT = ("Gráfico de barras de los votos por grupo parlamentario: "
+            "a favor, en contra, abstenciones y ausencias.")
 
 # Couleurs du graphique (palette moderne, fond sombre)
 BG = "#0f1420"
@@ -173,8 +180,11 @@ def fetch_votaciones(source: str) -> List[Dict[str, Any]]:
         votaciones: List[Dict[str, Any]] = []
         offset = 0
         while True:
-            data = fetch_json(f"{ENTUMANO_API}/votaciones",
-                              params={"limit": "100", "offset": str(offset)})
+            params = {"limit": "100", "offset": str(offset)}
+            if SINCE_DATE:
+                # Filtre côté serveur : seulement depuis SINCE_DATE.
+                params["desde"] = SINCE_DATE
+            data = fetch_json(f"{ENTUMANO_API}/votaciones", params=params)
             items = data.get("items", [])
             votaciones += items
             offset += len(items)
@@ -185,6 +195,9 @@ def fetch_votaciones(source: str) -> List[Dict[str, Any]]:
             vot = normalize_vote(raw)
             if vot and vot.get("id"):
                 out.append(vot)
+        if SINCE_DATE:
+            # Double filtre de sécurité côté client.
+            out = [v for v in out if (v.get("fecha") or "") >= SINCE_DATE]
         return out
     elif source == "congreso":
         raise NotImplementedError(
@@ -235,17 +248,17 @@ def build_main_toot(vot: Dict[str, Any]) -> str:
     """Toot de synthèse : résultat global + totaux + source."""
     t = vot["totales"]
     lines = [
-        f"🗳️ Votation du Congreso de los Diputados",
-        f"📅 {vot.get('fecha', 'date inconnue')} — Session {vot.get('sesion', '?')}",
+        "🗳️ Votación del Congreso de los Diputados",
+        f"📅 {vot.get('fecha', 'fecha desconocida')} — Sesión {vot.get('sesion', '?')}",
         "",
         f"📌 {vot['titulo'][:220]}",
         "",
-        f"Résultat : {vot.get('resultado', 'n/d')}",
+        f"Resultado: {vot.get('resultado', 'n/d')}",
         f"{SÍ} {t.get('sí', 0)}   {NO} {t.get('no', 0)}   "
         f"{ABS} abst. {t.get('abstención', 0)}",
         "",
-        f"Détail par groupe ⬇️ (fil)",
-        f"Source : {vot['url']}",
+        "Detalle por grupo ⬇️ (hilo)",
+        f"Fuente: {vot['url']}",
         HASHTAGS,
     ]
     text = "\n".join(lines)
@@ -262,8 +275,8 @@ def build_group_toot(vot: Dict[str, Any]) -> str:
             f"{ABS} {g.get('abst', 0)}  {AUSE} abs. {g.get('ausentes', 0)}"
             f"  — {nombre}"
         )
-    header = f"🧭 Détail par groupe parlementaire — {vot.get('titulo', '')[:100]}"
-    footer = f"Source officielle : {vot['url']}"
+    header = f"🧭 Detalle por grupo parlamentario — {vot.get('titulo', '')[:100]}"
+    footer = f"Fuente oficial: {vot['url']}"
     body = "\n".join(rows)
     return f"{header}\n\n{body}\n\n{footer}"[:MAX_TOOT_LEN]
 
@@ -344,14 +357,14 @@ def build_vote_chart(vot: Dict[str, Any], path: str = IMAGE_PATH) -> str:
         ax.plot([x - 0.08, x - 0.08], [3.82, 4.18], color=col, lw=3,
                 solid_capstyle="round", zorder=3)
 
-    # Barres arrondies par groupe
-    bar_h = 0.30
-    gap = 0.24
-    y0 = 3.05
+    # Barres arrondies par groupe, avec valeurs détaillées
+    bar_h = 0.26
+    gap = 0.12
+    y0 = 3.15
     max_total = max([sum([g.get("sí", 0), g.get("no", 0),
                           g.get("abst", 0), g.get("ausentes", 0)])
                      for g in grupos] or [1]) or 1
-    scale = 8.4 / max_total
+    scale = 7.2 / max_total
     for i, g in enumerate(grupos):
         y = y0 - i * (bar_h + gap)
         segs = [(g.get("sí", 0), COLOR_SÍ), (g.get("no", 0), COLOR_NO),
@@ -368,19 +381,40 @@ def build_vote_chart(vot: Dict[str, Any], path: str = IMAGE_PATH) -> str:
                 (left, y), width, bar_h,
                 boxstyle="round,pad=0,rounding_size=0.12",
                 fc=col, ec="none", zorder=3))
+            # Valeur chiffrée sur le segment (si la place le permet)
+            if width > 0.35:
+                ax.text(left + width / 2, y + bar_h / 2, str(val),
+                        color=BG, fontsize=8, fontweight="bold",
+                        va="center", ha="center", zorder=4)
             left += width
+        # Détail chiffré complet à droite de la barre
+        detalle = (f"{g.get('sí', 0)}✓ {g.get('no', 0)}✗ "
+                   f"{g.get('abst', 0)}○ {g.get('ausentes', 0)}–")
+        ax.text(left + 0.18, y + bar_h / 2, detalle,
+                color=TXT_DIM, fontsize=7.5, va="center", zorder=3)
 
-    # Pied : légende + source
-    legend = "  ".join([
-        f"● A favor", f"● En contra", f"● Abstención", f"● Ausentes"])
+    # Récapitulatif des positions : quels groupes ont voté quoi
+    a_favor = [g.get("grupo", "?") for g in grupos if g.get("sí", 0)
+               >= max(g.get("no", 0), g.get("abst", 0))]
+    en_contra = [g.get("grupo", "?") for g in grupos if g.get("no", 0)
+                 > max(g.get("sí", 0), g.get("abst", 0))]
+    y_rec = y0 - len(grupos) * (bar_h + gap) - 0.10
+    if a_favor:
+        ax.text(0.78, y_rec, "A favor : " + ", ".join(a_favor),
+                color=COLOR_SÍ, fontsize=8.5, va="center", zorder=3)
+    if en_contra:
+        ax.text(0.78, y_rec - 0.28, "En contra : " + ", ".join(en_contra),
+                color=COLOR_NO, fontsize=8.5, va="center", zorder=3)
+
+    # Pied : légende + source (au-dessus du récapitulatif des positions)
     colors = [COLOR_SÍ, COLOR_NO, COLOR_ABS, COLOR_AUSE]
     x_leg = 0.78
     for lbl, col in zip(["● A favor", "● En contra", "● Abstención",
                          "● Ausentes"], colors):
-        ax.text(x_leg, 0.55, lbl, color=col, fontsize=8.5,
+        ax.text(x_leg, 0.62, lbl, color=col, fontsize=8.5,
                 va="center", zorder=3)
         x_leg += 0.105 * len(lbl) + 0.32
-    ax.text(11.3, 0.55, "Fuente: congreso.es", color=TXT_DIM, fontsize=8,
+    ax.text(11.3, 0.62, "Fuente: congreso.es", color=TXT_DIM, fontsize=8,
             va="center", ha="right", zorder=3)
 
     fig.savefig(path, dpi=100, facecolor=BG)
@@ -430,6 +464,11 @@ class MastodonClient:
                 data={"description": alt_text},
                 timeout=120,
             )
+        if resp.status_code == 403:
+            raise RuntimeError(
+                "403 sur /api/v2/media : le jeton n'a probablement pas la "
+                "portée write:media. Régénérez le jeton de l'application "
+                "avec read:accounts, write:statuses et write:media.")
         resp.raise_for_status()
         media = resp.json()
         # L'encodage peut être asynchrone : on attend que l'URL existe.
